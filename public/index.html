@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>M3U8 Downloader</title>
+    <style>
+        body {
+            font: 15px/1.4 system-ui, sans-serif;
+            max-width: 760px;
+            margin: 2rem auto;
+            padding: 0 1rem;
+            color: #222;
+        }
+
+        h1 {
+            font-size: 1.3rem;
+        }
+
+        h2 {
+            font-size: 1rem;
+            margin: 1.2rem 0 .4rem;
+        }
+
+        input[type=text],
+        textarea {
+            width: 100%;
+            box-sizing: border-box;
+            padding: .5rem;
+            font: inherit;
+        }
+
+        textarea {
+            height: 3.5rem;
+        }
+
+        details {
+            margin: .5rem 0;
+        }
+
+        button {
+            padding: .5rem 1rem;
+            font: inherit;
+            cursor: pointer;
+        }
+
+        label {
+            display: block;
+            padding: .15rem 0;
+        }
+
+        small {
+            color: #666;
+        }
+
+        .job {
+            border: 1px solid #ccc;
+            border-radius: 6px;
+            padding: .7rem;
+            margin: .6rem 0;
+        }
+
+        .bar {
+            height: 8px;
+            background: #eee;
+            border-radius: 4px;
+            overflow: hidden;
+            margin: .4rem 0;
+        }
+
+        .bar>div {
+            height: 100%;
+            background: #2a7;
+            transition: width .2s;
+        }
+
+        .err {
+            color: #b00;
+        }
+
+        .sub {
+            font-size: .85rem;
+            color: #555;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>M3U8 Downloader</h1>
+
+    <input type="text" id="url" placeholder="https://example.com/master.m3u8">
+    <details>
+        <summary>Optional: file name and request headers</summary>
+        <input type="text" id="name" placeholder="File name (without extension)" style="margin:.4rem 0">
+        <textarea id="headers" placeholder="Referer: https://example.com/&#10;Cookie: ..."></textarea>
+    </details>
+    <button id="probe">Analyze</button> <span id="probeMsg" class="err"></span>
+
+    <div id="options" hidden>
+        <h2>Video quality</h2>
+        <div id="videos"></div>
+        <div id="audioBox">
+            <h2>Audio tracks</h2>
+            <div id="audios"></div>
+        </div>
+        <div id="subBox">
+            <h2>Subtitles</h2>
+            <div id="subs"></div>
+        </div>
+        <p><button id="add">Add to queue</button> <span id="addMsg" class="err"></span></p>
+    </div>
+
+    <h2>Jobs</h2>
+    <div id="jobs"><small>No jobs yet.</small></div>
+
+    <script>
+        const $ = (id) => document.getElementById(id);
+        // Build DOM with textContent only: track names come from remote playlists.
+        const h = (tag, props = {}, ...kids) => {
+            const e = Object.assign(document.createElement(tag), props);
+            e.append(...kids);
+            return e;
+        };
+        const post = async (path, body) => {
+            const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || r.statusText);
+            return d;
+        };
+        const fmtBytes = (n) => n > 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : (n / 1e3 | 0) + ' KB';
+
+        let probed = null;
+
+        $('probe').onclick = async () => {
+            $('probeMsg').textContent = '';
+            $('options').hidden = true;
+            $('probe').disabled = true;
+            try {
+                probed = await post('/api/probe', { url: $('url').value.trim(), headers: $('headers').value });
+                render();
+            } catch (e) { $('probeMsg').textContent = e.message; }
+            $('probe').disabled = false;
+        };
+
+        function render() {
+            const mb = (v) => v.bandwidth ? ` · ${(v.bandwidth / 1e6).toFixed(2)} Mbps` : '';
+            $('videos').replaceChildren(...probed.variants.map((v, i) => h('label', {},
+                h('input', { type: 'radio', name: 'video', value: i, checked: i === 0 }),
+                ` ${v.resolution || v.label || 'Stream'}${v.fps ? ' @' + v.fps : ''}${mb(v)} `, h('small', {}, v.codecs || ''))));
+            const checks = (list, name) => list.map((t, i) => h('label', {},
+                h('input', { type: 'checkbox', name, value: i, checked: t.default }),
+                ` ${t.name}${t.lang ? ' (' + t.lang + ')' : ''} `, h('small', {}, t.group)));
+            $('audios').replaceChildren(...checks(probed.audio, 'audio'));
+            $('subs').replaceChildren(...checks(probed.subtitles, 'subs'));
+            $('audioBox').hidden = !probed.audio.length;
+            $('subBox').hidden = !probed.subtitles.length;
+            $('options').hidden = false;
+        }
+
+        $('add').onclick = async () => {
+            $('addMsg').textContent = '';
+            const picked = (name, list) => [...document.querySelectorAll(`input[name=${name}]:checked`)].map((c) => list[+c.value]);
+            try {
+                const job = await post('/api/jobs', {
+                    video: picked('video', probed.variants)[0],
+                    audio: picked('audio', probed.audio),
+                    subs: picked('subs', probed.subtitles),
+                    name: $('name').value, headers: $('headers').value,
+                });
+                saveId(job.id);
+                track(job.id);
+            } catch (e) { $('addMsg').textContent = e.message; }
+        };
+
+        // Job ids are remembered per browser so a refresh keeps the list.
+        const ids = () => JSON.parse(localStorage.getItem('jobs') || '[]');
+        const saveId = (id) => localStorage.setItem('jobs', JSON.stringify([id, ...ids().filter((x) => x !== id)]));
+        const dropId = (id) => localStorage.setItem('jobs', JSON.stringify(ids().filter((x) => x !== id)));
+
+        function track(id) {
+            if (document.getElementById('job-' + id)) return;
+            if ($('jobs').firstChild?.tagName === 'SMALL') $('jobs').replaceChildren();
+            const el = h('div', { className: 'job', id: 'job-' + id });
+            $('jobs').prepend(el);
+            let last = { t: Date.now(), bytes: 0 }, speed = 0;
+            const es = new EventSource(`/api/jobs/${id}/events`);
+            es.onmessage = (ev) => {
+                const j = JSON.parse(ev.data);
+                const now = Date.now();
+                if (now - last.t >= 1000) { speed = (j.bytes - last.bytes) / ((now - last.t) / 1000); last = { t: now, bytes: j.bytes }; }
+                const pct = j.status === 'done' ? 100 : j.total ? Math.floor((j.done / j.total) * 100) : 0;
+                const label = {
+                    queued: `Queued (position ${j.queuePos})`, preparing: 'Reading playlists…',
+                    downloading: `Downloading ${pct}% · ${j.done}/${j.total} segments · ${fmtBytes(j.bytes)} · ${fmtBytes(speed)}/s`,
+                    merging: 'Merging with ffmpeg…', done: `Ready · ${fmtBytes(j.size)}`, error: 'Failed',
+                }[j.status];
+                el.replaceChildren(
+                    h('b', {}, j.name), ' ', h('span', {}, label),
+                    h('div', { className: 'bar' }, h('div', { style: `width:${j.status === 'merging' ? 100 : pct}%` })),
+                    ...j.tracks.map((t) => h('div', { className: 'sub' }, `${t.label}: ${t.done}/${t.total}`)),
+                    ...(j.error ? [h('div', { className: 'err' }, j.error)] : []),
+                    ...(j.downloadUrl ? [h('a', { href: j.downloadUrl, textContent: 'Download' }), h('span', { className: 'sub' }, ' · available for ' + Math.max(0, Math.round((j.expiresAt - now) / 60000)) + ' min')] : []),
+                );
+                if (j.status === 'done' || j.status === 'error') es.close();
+            };
+            es.onerror = async () => {
+                // EventSource retries on its own; give up only if the job no longer exists.
+                if ((await fetch(`/api/jobs/${id}`)).status === 404) { es.close(); el.remove(); dropId(id); }
+            };
+        }
+
+        ids().reverse().forEach(track);
+    </script>
+</body>
+
+</html>
